@@ -56,7 +56,7 @@ public class ConfigManager {
     // Default values
     public static final int DEFAULT_LONG_PRESS_DURATION = 5000;
     public static final int DEFAULT_CLICK_CHECK_INTERVAL = 50;
-    public static final int DEFAULT_DETECT_INTERVAL = 80;
+    public static final int DEFAULT_DETECT_INTERVAL = 40;
     public static final int DEFAULT_CASTING_DELAY = 500;
     public static final int DEFAULT_FISHING_TIMEOUT = 30000;
 

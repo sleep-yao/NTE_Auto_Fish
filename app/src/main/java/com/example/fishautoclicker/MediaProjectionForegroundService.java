@@ -392,11 +392,10 @@ public class MediaProjectionForegroundService extends Service {
             boolean greenDetected = result != null && result.greenLeft >= 0 && result.greenRight >= 0;
             boolean yellowDetected = result != null && result.yellowX >= 0;
             
-            if (greenDetected || yellowDetected) {
+            if (greenDetected) {
                 barWasDetected = true;
-                barDisappearedTime = 0;
                 consecutiveFailures = 0;
-                if (greenDetected && yellowDetected) {
+                if (yellowDetected) {
                     lastValidResult = result;
                 }
                 controlCursor(result);
@@ -404,26 +403,25 @@ public class MediaProjectionForegroundService extends Service {
             } else {
                 consecutiveFailures++;
                 
-                if (consecutiveFailures <= 5 && lastValidResult != null) {
+                if (yellowDetected && lastValidResult != null) {
                     controlCursor(lastValidResult);
-                } else {
+                }
+                
+                if (barWasDetected && consecutiveFailures >= 8) {
+                    frameDetectionActive = false;
+                    consecutiveFailures = 0;
+                    lastValidResult = null;
                     FishAccessibilityService svc = FishAccessibilityService.getInstance();
                     if (svc != null) {
                         svc.updateDetectionResults(-1, -1, -1, -1, -1);
                     }
-                }
-                
-                if (barWasDetected) {
-                    if (barDisappearedTime == 0) {
-                        barDisappearedTime = System.currentTimeMillis();
-                    } else if (System.currentTimeMillis() - barDisappearedTime > 2000) {
-                        Log.d(TAG, "Fish caught!");
-                        frameDetectionActive = false;
-                        consecutiveFailures = 0;
-                        lastValidResult = null;
+                    Log.d(TAG, "Green bar disappeared (confirmed), waiting 5s for animation...");
+                    captureHandler.postDelayed(() -> {
+                        if (!fishingLoopActive) return;
+                        Log.d(TAG, "Animation complete, clicking to close and next cast");
                         handleFishCaught();
-                        return;
-                    }
+                    }, 5000);
+                    return;
                 } else {
                     long elapsed = System.currentTimeMillis() - fishingStartTime;
                     if (elapsed > config.getFishingTimeout()) {
@@ -436,9 +434,8 @@ public class MediaProjectionForegroundService extends Service {
                         }, 1000);
                         return;
                     }
+                    captureHandler.postDelayed(this, config.getDetectionInterval());
                 }
-                
-                captureHandler.postDelayed(this, config.getDetectionInterval());
             }
         }
     }
