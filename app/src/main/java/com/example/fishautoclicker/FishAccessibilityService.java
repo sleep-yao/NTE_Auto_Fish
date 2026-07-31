@@ -135,6 +135,9 @@ public class FishAccessibilityService extends AccessibilityService {
         fishingActive = false;
         instance = null;
         removeFloatingWindow();
+        hideDebugOverlay();
+        hideClickIndicator();
+        hideCenterMarker();
         Log.d(TAG, "Service destroyed");
     }
 
@@ -441,57 +444,67 @@ public class FishAccessibilityService extends AccessibilityService {
         }, durationMs + 500);
     }
 
-    // ===== Debug: visual click indicator (green dot, stays 1s) =====
+    // ===== Debug: visual click indicator (magenta dot, stays 300ms) =====
+    // Reuses a single window to avoid rapid addView/removeView cycles that cause
+    // "Input channel was disposed without first being removed" warnings
     private View clickIndicator;
+    private Runnable clickIndicatorHideTask;
 
     private void showClickIndicator(int x, int y) {
         if (!drawingEnabled) return;
+        mainHandler.removeCallbacks(clickIndicatorHideTask);
         mainHandler.post(() -> {
             try {
-                if (clickIndicator != null) {
-                    try { windowManager.removeView(clickIndicator); } catch (Exception ignored) {}
-                    clickIndicator = null;
-                }
                 int size = 50;
-                View dot = new View(this) {
-                    private final Paint paint = new Paint();
-                    {
-                        paint.setColor(Color.MAGENTA);
-                        paint.setAntiAlias(true);
-                        paint.setStyle(Paint.Style.FILL);
+
+                if (clickIndicator == null) {
+                    // Create the overlay view once and reuse it
+                    View dot = new View(FishAccessibilityService.this) {
+                        private final Paint paint = new Paint();
+                        {
+                            paint.setColor(Color.MAGENTA);
+                            paint.setAntiAlias(true);
+                            paint.setStyle(Paint.Style.FILL);
+                        }
+                        @Override
+                        protected void onDraw(Canvas canvas) {
+                            canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, getWidth() / 2f, paint);
+                        }
+                    };
+
+                    WindowManager.LayoutParams dotParams = new WindowManager.LayoutParams(
+                            size, size,
+                            getOverlayType(),
+                            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                    | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                                    | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                    | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                            PixelFormat.TRANSLUCENT
+                    );
+                    dotParams.gravity = Gravity.TOP | Gravity.START;
+                    dotParams.alpha = 0.9f;
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        dotParams.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
                     }
-                    @Override
-                    protected void onDraw(Canvas canvas) {
-                        canvas.drawCircle(getWidth() / 2f, getHeight() / 2f, getWidth() / 2f, paint);
+
+                    windowManager.addView(dot, dotParams);
+                    clickIndicator = dot;
+                }
+
+                // Just move and show the existing view — no addView/removeView cycle
+                WindowManager.LayoutParams lp = (WindowManager.LayoutParams) clickIndicator.getLayoutParams();
+                lp.x = x - size / 2;
+                lp.y = y - size / 2;
+                windowManager.updateViewLayout(clickIndicator, lp);
+                clickIndicator.setVisibility(View.VISIBLE);
+
+                // Auto-hide after 300ms by setting GONE (keeps the window alive)
+                clickIndicatorHideTask = () -> {
+                    if (clickIndicator != null) {
+                        clickIndicator.setVisibility(View.GONE);
                     }
                 };
-
-                WindowManager.LayoutParams dotParams = new WindowManager.LayoutParams(
-                        size, size,
-                        getOverlayType(),
-                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-                                | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-                        PixelFormat.TRANSLUCENT
-                );
-                dotParams.gravity = Gravity.TOP | Gravity.START;
-                dotParams.x = x - size / 2;
-                dotParams.y = y - size / 2;
-                dotParams.alpha = 0.9f;
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    dotParams.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
-                }
-
-                windowManager.addView(dot, dotParams);
-                clickIndicator = dot;
-
-                mainHandler.postDelayed(() -> {
-                    try {
-                        windowManager.removeView(dot);
-                        if (clickIndicator == dot) clickIndicator = null;
-                    } catch (Exception ignored) {}
-                }, 300);
+                mainHandler.postDelayed(clickIndicatorHideTask, 300);
             } catch (Exception e) {
                 Log.e(TAG, "Failed to show click indicator: " + e.getMessage());
             }
@@ -514,8 +527,11 @@ public class FishAccessibilityService extends AccessibilityService {
     // ===== Debug: show all key regions as red boxes =====
     private View debugOverlayView;
     private boolean debugOverlayVisible = false;
+    private long lastOverlayInvalidateTime = 0;
+    private static final long OVERLAY_INVALIDATE_MIN_INTERVAL = 200; // ms — throttle to reduce WM redraws
 
     private void hideClickIndicator() {
+        mainHandler.removeCallbacks(clickIndicatorHideTask);
         if (clickIndicator != null) {
             try { windowManager.removeView(clickIndicator); } catch (Exception ignored) {}
             clickIndicator = null;
@@ -609,11 +625,15 @@ public class FishAccessibilityService extends AccessibilityService {
         this.detectedGreenRight = greenRight;
         this.detectedGreenTop = greenTop;
         this.detectedGreenBottom = greenBottom;
-        mainHandler.post(() -> {
-            if (debugOverlayVisible && debugOverlayView != null) {
-                debugOverlayView.invalidate();
-            }
-        });
+        long now = System.currentTimeMillis();
+        if (now - lastOverlayInvalidateTime >= OVERLAY_INVALIDATE_MIN_INTERVAL) {
+            lastOverlayInvalidateTime = now;
+            mainHandler.post(() -> {
+                if (debugOverlayVisible && debugOverlayView != null) {
+                    debugOverlayView.invalidate();
+                }
+            });
+        }
     }
 
     public void showDebugOverlay() {

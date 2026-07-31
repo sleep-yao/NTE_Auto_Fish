@@ -29,6 +29,7 @@ import android.view.WindowManager;
 import android.widget.Toast;
 import androidx.core.app.NotificationCompat;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.io.File;
 import java.io.FileOutputStream;
 
@@ -75,6 +76,12 @@ public class MediaProjectionForegroundService extends Service {
     private byte[] uBuffer = null;
     private byte[] vBuffer = null;
     private Bitmap reusableBitmap = null;
+
+    // Reusable buffers for detection (avoid per-frame allocations → eliminate GC pressure)
+    private int[] scanRowBuffer = null;       // single-row pixel buffer for getPixels()
+    private int[] greenVotesReuse = null;      // reused green vote counts
+    private int[] yellowVotesReuse = null;     // reused yellow vote counts
+    private final DetectionResult reusableResult = new DetectionResult();
 
     private ConfigManager config;
     private long lastClickTime = 0;
@@ -380,7 +387,15 @@ public class MediaProjectionForegroundService extends Service {
     private boolean barWasDetected = false;
     private long barDisappearedTime = 0;
     private int consecutiveFailures = 0;
-    private DetectionResult lastValidResult = null;
+    // Cache last valid detection values (primitives to avoid reference aliasing with reusableResult)
+    private int lastValidYellowX = -1;
+    private int lastValidGreenCenter = -1;
+    private int lastValidGreenLeft = -1;
+    private int lastValidGreenRight = -1;
+    private int lastValidGreenTop = -1;
+    private int lastValidGreenBottom = -1;
+    private int lastValidGreenWidth = -1;
+    private boolean hasLastValidResult = false;
 
     private class DetectionRunnable implements Runnable {
         @Override
@@ -396,21 +411,28 @@ public class MediaProjectionForegroundService extends Service {
                 barWasDetected = true;
                 consecutiveFailures = 0;
                 if (yellowDetected) {
-                    lastValidResult = result;
+                    lastValidYellowX = result.yellowX;
+                    lastValidGreenCenter = result.greenCenter;
+                    lastValidGreenLeft = result.greenLeft;
+                    lastValidGreenRight = result.greenRight;
+                    lastValidGreenTop = result.greenTop;
+                    lastValidGreenBottom = result.greenBottom;
+                    lastValidGreenWidth = result.greenWidth;
+                    hasLastValidResult = true;
                 }
                 controlCursor(result);
                 captureHandler.postDelayed(this, config.getDetectionInterval());
             } else {
                 consecutiveFailures++;
                 
-                if (yellowDetected && lastValidResult != null) {
-                    controlCursor(lastValidResult);
+                if (yellowDetected && hasLastValidResult) {
+                    controlCursor(buildLastValidResult());
                 }
                 
                 if (barWasDetected && consecutiveFailures >= 8) {
                     frameDetectionActive = false;
                     consecutiveFailures = 0;
-                    lastValidResult = null;
+                    hasLastValidResult = false;
                     FishAccessibilityService svc = FishAccessibilityService.getInstance();
                     if (svc != null) {
                         svc.updateDetectionResults(-1, -1, -1, -1, -1);
@@ -428,7 +450,7 @@ public class MediaProjectionForegroundService extends Service {
                         Log.d(TAG, "Timeout, retrying...");
                         frameDetectionActive = false;
                         consecutiveFailures = 0;
-                        lastValidResult = null;
+                        hasLastValidResult = false;
                         captureHandler.postDelayed(() -> {
                             if (fishingLoopActive) executeOneFishingCycle();
                         }, 1000);
@@ -531,41 +553,45 @@ public class MediaProjectionForegroundService extends Service {
         }
     }
 
-    /** Only detect bar/cursor positions, return DetectionResult. */
-    private DetectionResult detectShapes(Bitmap bmp) {
-        DetectionResult result = new DetectionResult();
-        int w = bmp.getWidth();
-        int h = bmp.getHeight();
-        
-        int sampleY = h / 2;
-        
-        int sampleInterval = 1;
-        int numSamples = (w + sampleInterval - 1) / sampleInterval;
-        
-        int[] greenVotes = new int[numSamples];
-        int[] yellowVotes = new int[numSamples];
-        
-        for (int i = 0; i < numSamples; i++) {
-            int x = i * sampleInterval;
-            if (x >= w) x = w - 1;
-            
-            int pixel = bmp.getPixel(x, sampleY);
-            
-            if (isGreen(pixel)) greenVotes[i]++;
-            if (isYellow(pixel)) yellowVotes[i]++;
+    /** Only detect bar/cursor positions from a single-row pixel buffer. Reuses vote arrays and result object. */
+    private DetectionResult detectShapesFast(int[] rowPixels, int roiW, int roiH) {
+        // Reset reusable result
+        reusableResult.yellowX = -1;
+        reusableResult.greenLeft = -1;
+        reusableResult.greenRight = -1;
+        reusableResult.greenTop = -1;
+        reusableResult.greenBottom = -1;
+        reusableResult.greenCenter = -1;
+        reusableResult.greenWidth = -1;
+
+        // Resize and zero-out reusable vote arrays
+        if (greenVotesReuse == null || greenVotesReuse.length < roiW) {
+            greenVotesReuse = new int[roiW];
         }
-        
+        if (yellowVotesReuse == null || yellowVotesReuse.length < roiW) {
+            yellowVotesReuse = new int[roiW];
+        }
+        Arrays.fill(greenVotesReuse, 0, roiW, 0);
+        Arrays.fill(yellowVotesReuse, 0, roiW, 0);
+
+        // Single pass: classify each column
+        for (int i = 0; i < roiW; i++) {
+            int pixel = rowPixels[i];
+            if (isGreen(pixel)) greenVotesReuse[i]++;
+            if (isYellow(pixel)) yellowVotesReuse[i]++;
+        }
+
         int greenStart = -1, greenEnd = -1;
-        for (int i = 0; i < numSamples; i++) {
-            if (greenVotes[i] >= 1) {
+        for (int i = 0; i < roiW; i++) {
+            if (greenVotesReuse[i] >= 1) {
                 if (greenStart < 0) greenStart = i;
                 greenEnd = i;
             }
         }
-        
+
         int yellowStart = -1, yellowEnd = -1;
-        for (int i = 0; i < numSamples; i++) {
-            if (yellowVotes[i] >= 1) {
+        for (int i = 0; i < roiW; i++) {
+            if (yellowVotesReuse[i] >= 1) {
                 if (yellowStart < 0) yellowStart = i;
                 yellowEnd = i;
             }
@@ -574,80 +600,72 @@ public class MediaProjectionForegroundService extends Service {
         if (greenStart >= 0 && greenEnd >= 0) {
             int greenStripWidth = greenEnd - greenStart + 1;
             if (greenStripWidth >= 2) {
-                int greenCenterStrip = (greenStart + greenEnd) / 2;
-                result.greenLeft = greenStart * sampleInterval;
-                result.greenRight = greenEnd * sampleInterval + sampleInterval;
-                result.greenWidth = result.greenRight - result.greenLeft;
-                result.greenCenter = greenCenterStrip * sampleInterval + sampleInterval / 2;
-                result.greenTop = 0;
-                result.greenBottom = h;
+                reusableResult.greenLeft = greenStart;
+                reusableResult.greenRight = greenEnd + 1;
+                reusableResult.greenWidth = reusableResult.greenRight - reusableResult.greenLeft;
+                reusableResult.greenCenter = (greenStart + greenEnd) / 2;
+                reusableResult.greenTop = 0;
+                reusableResult.greenBottom = roiH;
             }
         }
 
         if (yellowStart >= 0 && yellowEnd >= 0) {
-            int yellowCenterStrip = (yellowStart + yellowEnd) / 2;
-            result.yellowX = yellowCenterStrip * sampleInterval + sampleInterval / 2;
+            reusableResult.yellowX = (yellowStart + yellowEnd) / 2;
         }
 
-        Log.d(TAG, "Detect: green=" + (greenStart >= 0 ? greenStart + "-" + greenEnd : "none") 
-            + " yellow=" + (yellowStart >= 0 ? yellowStart + "-" + yellowEnd : "none"));
-
-        return result;
+        return reusableResult;
     }
 
-    /** Detect cursor/bar positions. Returns DetectionResult. */
+    /* [Replaced by detectShapesFast to eliminate per-frame Bitmap allocations] */
+
+    /** Detect cursor/bar positions. Returns DetectionResult. ZERO bitmap allocations per frame. */
     private DetectionResult detectAndControl() {
         Image image = imageReader.acquireLatestImage();
         if (image == null) {
             return null;
         }
 
-        Bitmap bmp = null;
-        Bitmap croppedBmp = null;
-        Bitmap roi = null;
         try {
-            bmp = imageToBitmap(image);
+            Bitmap bmp = imageToBitmap(image);
             if (bmp == null) {
                 return null;
             }
-            
+
             // Dynamic black-bar cropping: detect actual game canvas on first few frames
             if (!blackBarCalibrated) {
                 calibrateBlackBars(bmp);
             }
-            
-            // Apply cached black-bar crop if calibrated
-            if (blackBarCalibrated && gameCanvasWidth > 0 && gameCanvasHeight > 0) {
-                croppedBmp = Bitmap.createBitmap(bmp, cropLeftOffset, cropTopOffset, gameCanvasWidth, gameCanvasHeight);
-                screenWidth = gameCanvasWidth;
-                screenHeight = gameCanvasHeight;
-            } else {
-                croppedBmp = bmp;
-            }
-            
-            Rect scanRect = config.scanRect(originalScreenWidth, originalScreenHeight);
-            int scanLeft = Math.max(0, scanRect.left - cropLeftOffset);
-            int scanTop = Math.max(0, scanRect.top - cropTopOffset);
-            int scanRight = Math.min(croppedBmp.getWidth(), scanRect.right - cropLeftOffset);
-            int scanBottom = Math.min(croppedBmp.getHeight(), scanRect.bottom - cropTopOffset);
-            
-            scanRect.left = scanLeft;
-            scanRect.top = scanTop;
-            scanRect.right = scanRight;
-            scanRect.bottom = scanBottom;
 
-            if (scanRect.width() <= 0 || scanRect.height() <= 0) {
+            // Calculate scan region in the full bitmap (account for black bar crop)
+            Rect scanRect = config.scanRect(originalScreenWidth, originalScreenHeight);
+            int scanLeft = Math.max(0, scanRect.left);
+            int scanTop = Math.max(0, scanRect.top);
+            int scanRight = Math.min(bmp.getWidth(), scanRect.right);
+            int scanBottom = Math.min(bmp.getHeight(), scanRect.bottom);
+
+            if (blackBarCalibrated && gameCanvasWidth > 0 && gameCanvasHeight > 0) {
+                scanLeft = Math.max(cropLeftOffset, scanLeft);
+                scanTop = Math.max(cropTopOffset, scanTop);
+                scanRight = Math.min(cropLeftOffset + gameCanvasWidth, scanRight);
+                scanBottom = Math.min(cropTopOffset + gameCanvasHeight, scanBottom);
+            }
+
+            int roiW = scanRight - scanLeft;
+            int roiH = scanBottom - scanTop;
+            if (roiW <= 0 || roiH <= 0) {
                 return null;
             }
 
-            roi = Bitmap.createBitmap(croppedBmp, scanRect.left, scanRect.top, scanRect.width(), scanRect.height());
-            return detectShapes(roi);
+            // ★ KEY OPTIMIZATION: detectShapes only reads ONE row (middle of ROI).
+            // Instead of creating croppedBmp + roi Bitmaps every frame, read the row directly from bmp.
+            int sampleY = scanTop + roiH / 2;
+            if (scanRowBuffer == null || scanRowBuffer.length < roiW) {
+                scanRowBuffer = new int[roiW];
+            }
+            bmp.getPixels(scanRowBuffer, 0, roiW, scanLeft, sampleY, roiW, 1);
+
+            return detectShapesFast(scanRowBuffer, roiW, roiH);
         } finally {
-            // Only recycle croppedBmp if it was a new allocation (different from reusable bmp)
-            if (croppedBmp != null && croppedBmp != bmp) croppedBmp.recycle();
-            // roi is always a new allocation from createBitmap
-            if (roi != null) roi.recycle();
-            // IMPORTANT: bmp is the reusable bitmap from imageToBitmap, do NOT recycle it
             image.close();
         }
     }
@@ -876,6 +894,23 @@ public class MediaProjectionForegroundService extends Service {
         return null;
     }
     
+    /** Build a snapshot DetectionResult from cached last-valid primitives (rare path, allocation OK). */
+    private DetectionResult buildLastValidResult() {
+        // Return reusableResult if it already matches (e.g. called immediately after save)
+        if (reusableResult.yellowX == lastValidYellowX
+                && reusableResult.greenCenter == lastValidGreenCenter) {
+            return reusableResult;
+        }
+        reusableResult.yellowX = lastValidYellowX;
+        reusableResult.greenCenter = lastValidGreenCenter;
+        reusableResult.greenLeft = lastValidGreenLeft;
+        reusableResult.greenRight = lastValidGreenRight;
+        reusableResult.greenTop = lastValidGreenTop;
+        reusableResult.greenBottom = lastValidGreenBottom;
+        reusableResult.greenWidth = lastValidGreenWidth;
+        return reusableResult;
+    }
+
     /** Control cursor position based on detection result */
     private void controlCursor(DetectionResult result) {
         // Use cropped scanRect that matches what detectAndControl uses
@@ -907,10 +942,10 @@ public class MediaProjectionForegroundService extends Service {
                 // Determine direction from last known action
                 if (lastAction != 0) {
                     direction = lastAction;
-                } else if (lastValidResult != null && lastValidResult.yellowX >= 0) {
+                } else if (hasLastValidResult) {
                     // No last action: compute from last valid yellow position relative to green
-                    int lastCursorAbsX = scanLeft + lastValidResult.yellowX;
-                    int lastGreenCenterAbs = scanLeft + lastValidResult.greenCenter;
+                    int lastCursorAbsX = scanLeft + lastValidYellowX;
+                    int lastGreenCenterAbs = scanLeft + lastValidGreenCenter;
                     int lastDistance = lastCursorAbsX - lastGreenCenterAbs;
                     if (Math.abs(lastDistance) >= 10) {
                         direction = lastDistance > 0 ? 1 : 2;
